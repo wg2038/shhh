@@ -421,6 +421,49 @@ class FlipStateMachineTest {
     }
 
     @Test
+    fun upDebounceCancelsWhenTiltReturnsIntoHysteresisBand() {
+        val machine = FlipStateMachine(
+            hasGyroscope = true,
+            hasOpticalProximity = true,
+            config = fastConfig,
+        )
+
+        machine.onObservation(observation(0L, proximity = FlipStateMachine.Proximity.Near))
+        machine.onTimer(100L, stationary())
+        assertEquals(FlipStateMachine.Phase.FLIPPED, machine.phase)
+
+        // Tilt past the 30 deg exit threshold -> starts UP debounce.
+        var decision = machine.onObservation(
+            observation(
+                120L,
+                gravityZ = -4.0f,
+                horizontalGravity = 3.0f,
+                proximity = FlipStateMachine.Proximity.Near,
+            )
+        )
+        assertEquals(FlipStateMachine.Phase.FLIPPED, decision.phase)
+        assertEquals(FlipStateMachine.Target.UP, decision.pendingTarget)
+
+        // Return to ~17 deg inside the 15.2-30 deg hysteresis band: exit condition no longer holds,
+        // even though the phone does not meet the stricter face-down entry threshold.
+        decision = machine.onObservation(
+            observation(
+                135L,
+                gravityZ = -9.4f,
+                horizontalGravity = 2.8f,
+                proximity = FlipStateMachine.Proximity.Near,
+            )
+        )
+        assertEquals(FlipStateMachine.Phase.FLIPPED, decision.phase)
+        assertEquals(FlipStateMachine.Target.NONE, decision.pendingTarget)
+        assertTrue(decision.cancelScheduledCheck)
+
+        decision = machine.onTimer(150L, null)
+        assertEquals(FlipStateMachine.Phase.FLIPPED, decision.phase)
+        assertFalse(decision.exitDnd)
+    }
+
+    @Test
     fun nudgeDuringUpDebounceCancelsRestore() {
         val machine = FlipStateMachine(
             hasGyroscope = true,

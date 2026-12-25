@@ -37,7 +37,7 @@ jobs:
         run: ./gradlew lintDebug --stacktrace
 
       - name: Build Release APK
-        run: ./gradlew assembleRelease --stacktrace
+        run: ./gradlew assembleRelease -PallowDebugReleaseSigning=true --stacktrace
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4

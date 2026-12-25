@@ -46,6 +46,14 @@ val hasReleaseSigning = hasFileReleaseSigning || hasEnvReleaseSigning
 val requireReleaseSigning =
     providers.environmentVariable("SHHH_REQUIRE_RELEASE_SIGNING").orNull.equals("true", ignoreCase = true) ||
         providers.gradleProperty("requireReleaseSigning").orNull.equals("true", ignoreCase = true)
+val allowDebugReleaseSigning =
+    providers.environmentVariable("SHHH_ALLOW_DEBUG_RELEASE_SIGNING").orNull.equals("true", ignoreCase = true) ||
+        providers.gradleProperty("allowDebugReleaseSigning").orNull.equals("true", ignoreCase = true)
+val releaseArtifactTaskRequested = gradle.startParameter.taskNames.any { rawTask ->
+    val name = rawTask.substringAfterLast(':').lowercase()
+    name == "assemble" || name == "bundle" || name == "installrelease" ||
+        (name.endsWith("release") && listOf("assemble", "bundle", "package", "install").any { name.startsWith(it) })
+}
 
 abstract class GitReleaseTagsValueSource : ValueSource<String, GitReleaseTagsValueSource.Parameters> {
     interface Parameters : ValueSourceParameters {
@@ -287,9 +295,18 @@ android {
                     "Release signing is required (SHHH_REQUIRE_RELEASE_SIGNING=true), but no valid keystore was configured."
                 )
             }
+            if (!hasReleaseSigning && !allowDebugReleaseSigning && releaseArtifactTaskRequested) {
+                throw GradleException(
+                    "Release signing is not configured. Provide keystore.properties or SHHH_KEYSTORE_* variables, " +
+                        "or pass -PallowDebugReleaseSigning=true for a debug-signed local build."
+                )
+            }
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
             } else {
+                if (releaseArtifactTaskRequested) {
+                    logger.warn("Release build is falling back to the debug signing key because debug signing was explicitly allowed.")
+                }
                 signingConfigs.getByName("debug")
             }
             proguardFiles(

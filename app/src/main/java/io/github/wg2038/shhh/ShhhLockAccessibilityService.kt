@@ -21,9 +21,15 @@ class ShhhLockAccessibilityService : AccessibilityService() {
         instance = this
         val prefs = getSharedPreferences(PrefsKeys.PREFS_NAME, Context.MODE_PRIVATE)
         if (prefs.getBoolean(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH, false)) {
+            val pendingAt = prefs.getLong(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH_TS, 0L)
+            val ageMs = System.currentTimeMillis() - pendingAt
+            val pendingFresh = pendingAt > 0L && ageMs in 0..PrefsKeys.PENDING_AUTO_LOCK_AUTH_TTL_MS
             prefs.edit {
-                putBoolean(PrefsKeys.KEY_AUTO_LOCK_SCREEN, true)
+                if (pendingFresh) {
+                    putBoolean(PrefsKeys.KEY_AUTO_LOCK_SCREEN, true)
+                }
                 putBoolean(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH, false)
+                remove(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH_TS)
             }
         }
         Log.i(TAG, "ShhhLockAccessibilityService connected successfully.")

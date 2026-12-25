@@ -45,11 +45,14 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.wg2038.shhh.ui.screens.HomeScreen
 import io.github.wg2038.shhh.ui.screens.OnboardingScreen
+import io.github.wg2038.shhh.ui.theme.DefaultDarkColorScheme
+import io.github.wg2038.shhh.ui.theme.DefaultLightColorScheme
 import io.github.wg2038.shhh.ui.theme.ExpressiveMotionTokens
 import io.github.wg2038.shhh.ui.theme.ExpressiveShapeTokens
 import io.github.wg2038.shhh.ui.theme.ExpressiveTypographyTokens
 import io.github.wg2038.shhh.ui.theme.MonetThemeResolver
 import io.github.wg2038.shhh.ui.theme.ShhhTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -66,6 +69,36 @@ private data class StartupState(
     val colorScheme: ColorScheme,
 )
 
+private const val TAG = "MainActivity"
+
+private fun loadStartupState(context: Context, darkTheme: Boolean): StartupState {
+    val prefs = context.getSharedPreferences(PrefsKeys.PREFS_NAME, Context.MODE_PRIVATE)
+    val access = ShhhLockAccessibilityService.isAccessibilityServiceEnabled(context)
+    if (prefs.getBoolean(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH, false)) {
+        val pendingAt = prefs.getLong(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH_TS, 0L)
+        val ageMs = System.currentTimeMillis() - pendingAt
+        val pendingFresh = pendingAt > 0L && ageMs in 0..PrefsKeys.PENDING_AUTO_LOCK_AUTH_TTL_MS
+        prefs.edit {
+            if (access && pendingFresh) {
+                putBoolean(PrefsKeys.KEY_AUTO_LOCK_SCREEN, true)
+            }
+            putBoolean(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH, false)
+            remove(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH_TS)
+        }
+    }
+    return StartupState(
+        onboardingComplete = prefs.getBoolean(PrefsKeys.KEY_ONBOARDING_COMPLETE, false),
+        hasDndPermission = checkDndPermission(context),
+        isIgnoringBatteryOptimization = checkBatteryOptimization(context),
+        hasAccessibilityPermission = access,
+        notifPermissionAsked = prefs.getBoolean(PrefsKeys.KEY_NOTIF_PERMISSION_ASKED, false),
+        autoStartEnabled = prefs.getBoolean(PrefsKeys.KEY_AUTO_START_BOOT, true),
+        autoLockPref = prefs.getBoolean(PrefsKeys.KEY_AUTO_LOCK_SCREEN, false),
+        showToolbarHint = !prefs.getBoolean(PrefsKeys.KEY_TOOLBAR_HINT_SEEN, false),
+        colorScheme = MonetThemeResolver.resolveColorScheme(context, darkTheme),
+    )
+}
+
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -79,27 +112,24 @@ class MainActivity : ComponentActivity() {
 
             LaunchedEffect(Unit) {
                 startupState = withContext(Dispatchers.IO) {
-                    val prefs = context.getSharedPreferences(PrefsKeys.PREFS_NAME, Context.MODE_PRIVATE)
-                    val access = ShhhLockAccessibilityService.isAccessibilityServiceEnabled(context)
-                    if (prefs.getBoolean(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH, false)) {
-                        prefs.edit {
-                            if (access) {
-                                putBoolean(PrefsKeys.KEY_AUTO_LOCK_SCREEN, true)
-                            }
-                            putBoolean(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH, false)
-                        }
+                    try {
+                        loadStartupState(context, initialDark)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "Failed to load startup state", t)
+                        StartupState(
+                            onboardingComplete = false,
+                            hasDndPermission = false,
+                            isIgnoringBatteryOptimization = false,
+                            hasAccessibilityPermission = false,
+                            notifPermissionAsked = false,
+                            autoStartEnabled = true,
+                            autoLockPref = false,
+                            showToolbarHint = true,
+                            colorScheme = if (initialDark) DefaultDarkColorScheme else DefaultLightColorScheme,
+                        )
                     }
-                    StartupState(
-                        onboardingComplete = prefs.getBoolean(PrefsKeys.KEY_ONBOARDING_COMPLETE, false),
-                        hasDndPermission = checkDndPermission(context),
-                        isIgnoringBatteryOptimization = checkBatteryOptimization(context),
-                        hasAccessibilityPermission = access,
-                        notifPermissionAsked = prefs.getBoolean(PrefsKeys.KEY_NOTIF_PERMISSION_ASKED, false),
-                        autoStartEnabled = prefs.getBoolean(PrefsKeys.KEY_AUTO_START_BOOT, true),
-                        autoLockPref = prefs.getBoolean(PrefsKeys.KEY_AUTO_LOCK_SCREEN, false),
-                        showToolbarHint = !prefs.getBoolean(PrefsKeys.KEY_TOOLBAR_HINT_SEEN, false),
-                        colorScheme = MonetThemeResolver.resolveColorScheme(context, initialDark),
-                    )
                 }
             }
 
@@ -136,11 +166,15 @@ private fun MainUiRoot(initialState: StartupState) {
                 val (dnd, batt, access, isUserEnabled) = withContext(Dispatchers.IO) {
                     val accessNow = ShhhLockAccessibilityService.isAccessibilityServiceEnabled(context)
                     if (prefs.getBoolean(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH, false)) {
+                        val pendingAt = prefs.getLong(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH_TS, 0L)
+                        val ageMs = System.currentTimeMillis() - pendingAt
+                        val pendingFresh = pendingAt > 0L && ageMs in 0..PrefsKeys.PENDING_AUTO_LOCK_AUTH_TTL_MS
                         prefs.edit {
-                            if (accessNow) {
+                            if (accessNow && pendingFresh) {
                                 putBoolean(PrefsKeys.KEY_AUTO_LOCK_SCREEN, true)
                             }
                             putBoolean(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH, false)
+                            remove(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH_TS)
                         }
                     }
                     Quadruple(
@@ -352,7 +386,10 @@ private fun MainAppContent(
             confirmButton = {
                 TextButton(onClick = {
                     showAccessibilityDialog = false
-                    prefs.edit { putBoolean(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH, true) }
+                    prefs.edit {
+                        putBoolean(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH, true)
+                        putLong(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH_TS, System.currentTimeMillis())
+                    }
                     onOpenAccessibilitySettings()
                 }) {
                     Text(
@@ -405,6 +442,7 @@ private fun MainAppContent(
                     prefs.edit {
                         putBoolean(PrefsKeys.KEY_AUTO_LOCK_SCREEN, true)
                         putBoolean(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH, false)
+                        remove(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH_TS)
                     }
                 } else {
                     showAccessibilityDialog = true
@@ -414,6 +452,7 @@ private fun MainAppContent(
                 prefs.edit {
                     putBoolean(PrefsKeys.KEY_AUTO_LOCK_SCREEN, false)
                     putBoolean(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH, false)
+                    remove(PrefsKeys.KEY_PENDING_AUTO_LOCK_AUTH_TS)
                 }
             }
         },

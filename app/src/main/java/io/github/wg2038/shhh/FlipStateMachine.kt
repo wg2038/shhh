@@ -203,7 +203,7 @@ class FlipStateMachine(
                             scheduleCheckAtMs = deadlineMs,
                         )
                     }
-                } else if (faceDownPose && pendingTarget == Target.UP) {
+                } else if (pendingTarget == Target.UP) {
                     pendingTarget = Target.NONE
                     return decision(
                         releaseWakeLock = true,
@@ -260,6 +260,15 @@ class FlipStateMachine(
                 if (pendingTarget == Target.UP) {
                     if (timestampMs < deadlineMs) {
                         return decision(scheduleCheckAtMs = deadlineMs)
+                    }
+                    val exitStillActive = lastTiltExit ||
+                        (hasOpticalProximity && lastProximity is Proximity.Far)
+                    if (!exitStillActive) {
+                        pendingTarget = Target.NONE
+                        return decision(
+                            releaseWakeLock = true,
+                            cancelScheduledCheck = true,
+                        )
                     }
                     val shouldSuppress = hasOpticalProximity && lastProximity is Proximity.Far && !lastTiltExit
                     resetToIdle(clearSuppression = false)

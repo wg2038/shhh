@@ -76,6 +76,7 @@ class ShhhService : Service(), SensorEventListener {
 
     private var isProximityNear: Boolean = false
     private var hasOrientationSample: Boolean = false
+    private var lastOrientationTimestampMs: Long = -1L
     private var hasProximitySample: Boolean = false
     private var consecutiveGyroDisturbances: Int = 0
 
@@ -183,6 +184,14 @@ class ShhhService : Service(), SensorEventListener {
             null
         }
         applyDecision(flipStateMachine.onTimer(now, stillness))
+    }
+
+    private val orientationRetryRunnable = Runnable {
+        if (!this::flipStateMachine.isInitialized || shuttingDown || activeInstance !== this) return@Runnable
+        val mode = sensorMode
+        if (mode != SensorMode.STOPPED && activeOrientationSensor != null) {
+            applySensorMode(mode)
+        }
     }
 
     @SuppressLint("WakelockTimeout")
@@ -382,6 +391,7 @@ class ShhhService : Service(), SensorEventListener {
 
     private fun startDetection() {
         hasOrientationSample = false
+        lastOrientationTimestampMs = -1L
         hasProximitySample = false
         isProximityNear = false
         consecutiveGyroDisturbances = 0
@@ -394,6 +404,7 @@ class ShhhService : Service(), SensorEventListener {
         gyroTimestampNormalizer.reset()
         stillnessDetector.reset()
         flipStateMachine.reset(startFlipped = _isFlippedDown.value)
+        sensorHandler.removeCallbacks(orientationRetryRunnable)
         releaseWakeLock()
         val initialMode = if (flipStateMachine.phase == FlipStateMachine.Phase.FLIPPED) {
             SensorMode.FLIPPED_LOW_POWER
@@ -456,6 +467,7 @@ class ShhhService : Service(), SensorEventListener {
         releaseWakeLock()
         wakeLock = null
         hasOrientationSample = false
+        lastOrientationTimestampMs = -1L
         hasProximitySample = false
         consecutiveGyroDisturbances = 0
         super.onDestroy()
@@ -473,7 +485,12 @@ class ShhhService : Service(), SensorEventListener {
     private fun applySensorMode(mode: SensorMode, force: Boolean = false) {
         synchronized(sensorLock) {
             if (shuttingDown && mode != SensorMode.STOPPED) return
-            if (!force && sensorMode == mode) return
+            if (!force &&
+                sensorMode == mode &&
+                (activeOrientationSensor == null || registeredOrientationRate != null)
+            ) {
+                return
+            }
             sensorMode = mode
 
             if (force || mode == SensorMode.STOPPED) {
@@ -488,7 +505,10 @@ class ShhhService : Service(), SensorEventListener {
                     hasProximitySample = false
                     isProximityNear = false
                 }
-                if (mode == SensorMode.STOPPED) return
+                if (mode == SensorMode.STOPPED) {
+                    sensorHandler.removeCallbacks(orientationRetryRunnable)
+                    return
+                }
             }
 
             val wantOrientationRate: Int
@@ -565,18 +585,30 @@ class ShhhService : Service(), SensorEventListener {
                     if (registeredOrientationRate != null) {
                         sensorManager.unregisterListener(this, sensor)
                     }
-                    val registered = registerSensorWithFallback(sensor, wantOrientationRate, wantOrientationLatency)
+                    val registered = registerOrientationWithFallback(
+                        sensor,
+                        wantOrientationRate,
+                        wantOrientationLatency,
+                    )
                     if (registered) {
                         registeredOrientationRate = wantOrientationRate
                         registeredOrientationLatency = wantOrientationLatency
+                        sensorHandler.removeCallbacks(orientationRetryRunnable)
                     } else {
                         registeredOrientationRate = null
                         registeredOrientationLatency = null
+                        Log.w(TAG, "Failed to register orientation sensor listener; scheduling retry.")
+                        if (!shuttingDown && activeInstance === this) {
+                            sensorHandler.removeCallbacks(orientationRetryRunnable)
+                            sensorHandler.postDelayed(orientationRetryRunnable, ORIENTATION_RETRY_DELAY_MS)
+                        }
                     }
                 }
             }
 
-            if (!registeredFastAccel && wantFastAccel) {
+            if (!registeredFastAccel && wantFastAccel &&
+                accelerometerSensor?.type != activeOrientationSensor?.type
+            ) {
                 accelerometerSensor?.let { accel ->
                     registeredFastAccel = registerSensorWithFallback(accel, SensorManager.SENSOR_DELAY_GAME, 0)
                     if (!registeredFastAccel) {
@@ -645,6 +677,23 @@ class ShhhService : Service(), SensorEventListener {
         return sensorManager.registerListener(this, sensor, samplingPeriodUs, sensorHandler)
     }
 
+    private fun registerOrientationWithFallback(
+        sensor: Sensor,
+        samplingPeriodUs: Int,
+        maxReportLatencyUs: Int,
+    ): Boolean {
+        if (registerSensorWithFallback(sensor, samplingPeriodUs, maxReportLatencyUs)) return true
+        if (sensor.type == Sensor.TYPE_GRAVITY) {
+            val fallback = accelerometerSensor?.takeIf { it.type == Sensor.TYPE_ACCELEROMETER }
+            if (fallback != null) {
+                Log.w(TAG, "Gravity sensor registration failed; falling back to accelerometer for orientation.")
+                activeOrientationSensor = fallback
+                if (registerSensorWithFallback(fallback, samplingPeriodUs, maxReportLatencyUs)) return true
+            }
+        }
+        return false
+    }
+
     private fun onLiftSignal() {
         if (!this::flipStateMachine.isInitialized || shuttingDown) return
         if (flipStateMachine.phase != FlipStateMachine.Phase.FLIPPED) return
@@ -659,7 +708,7 @@ class ShhhService : Service(), SensorEventListener {
 
     override fun onSensorChanged(event: SensorEvent?) {
         event ?: return
-        if (shuttingDown || activeInstance !== this) return
+        if (shuttingDown || activeInstance !== this || sensorMode == SensorMode.STOPPED) return
         val now = SystemClock.elapsedRealtime()
 
         when (event.sensor.type) {
@@ -734,6 +783,7 @@ class ShhhService : Service(), SensorEventListener {
 
     private fun updateOrientation(x: Float, y: Float, z: Float, now: Long) {
         hasOrientationSample = true
+        lastOrientationTimestampMs = now
         currentXValue = x
         currentYValue = y
         currentZValue = z
@@ -761,9 +811,12 @@ class ShhhService : Service(), SensorEventListener {
             isProximityNear -> FlipStateMachine.Proximity.Near
             else -> FlipStateMachine.Proximity.Far
         }
+        val orientationFresh = hasOrientationSample &&
+            lastOrientationTimestampMs >= 0L &&
+            now - lastOrientationTimestampMs <= ORIENTATION_SAMPLE_MAX_AGE_MS
         return FlipStateMachine.Observation(
             timestampMs = now,
-            hasOrientationSample = hasOrientationSample,
+            hasOrientationSample = orientationFresh,
             gravityZ = currentZValue,
             horizontalGravity = hMag,
             proximity = proximity,
@@ -864,9 +917,11 @@ class ShhhService : Service(), SensorEventListener {
         exitValidationActive = false
         pendingAutoLock = false
         consecutiveGyroDisturbances = 0
-        sensorHandler.removeCallbacks(debounceRunnable)
-        sensorHandler.removeCallbacks(returnToLowPowerRunnable)
-        sensorHandler.removeCallbacks(autoLockRunnable)
+        hasOrientationSample = false
+        lastOrientationTimestampMs = -1L
+        hasProximitySample = false
+        isProximityNear = false
+        sensorHandler.removeCallbacksAndMessages(null)
         updateNotification(active = false)
         flipStateMachine.reset(startFlipped = false)
         applySensorMode(SensorMode.STOPPED, force = true)
@@ -903,6 +958,10 @@ class ShhhService : Service(), SensorEventListener {
                 val currentFilter = notifManager.currentInterruptionFilter
                 if (currentFilter == NotificationManager.INTERRUPTION_FILTER_ALL) {
                     notifManager.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY)
+                    if (notifManager.currentInterruptionFilter == NotificationManager.INTERRUPTION_FILTER_ALL) {
+                        Log.w(TAG, "Failed to enable DND: interruption filter did not change.")
+                        return EnableDndResult.FAILED
+                    }
                     wasDndActivatedByService = true
                 } else {
                     wasDndActivatedByService = false
@@ -940,20 +999,22 @@ class ShhhService : Service(), SensorEventListener {
     }
 
     private fun disableDoNotDisturb() {
-        try {
-            if (!notifManager.isNotificationPolicyAccessGranted) {
-                stopServiceDueToMissingDndPermission()
-                return
-            }
-            var turnedOff = false
-            synchronized(dndLock) {
-                if (_isDndActive.value) {
-                    if (notifManager.isNotificationPolicyAccessGranted && wasDndActivatedByService) {
-                        if (notifManager.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL) {
-                            notifManager.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
-                        }
+        if (!notifManager.isNotificationPolicyAccessGranted) {
+            stopServiceDueToMissingDndPermission()
+            return
+        }
+        var turnedOff = false
+        synchronized(dndLock) {
+            if (_isDndActive.value) {
+                try {
+                    if (wasDndActivatedByService &&
+                        notifManager.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+                    ) {
+                        notifManager.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
                     }
-
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error disabling DND", e)
+                } finally {
                     wasDndActivatedByService = false
                     persistState(active = false)
                     if (activeInstance === this) {
@@ -962,12 +1023,10 @@ class ShhhService : Service(), SensorEventListener {
                     turnedOff = true
                 }
             }
-            if (turnedOff) {
-                updateNotification(active = false)
-                triggerFlipUpHaptic()
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error disabling DND", e)
+        }
+        if (turnedOff) {
+            updateNotification(active = false)
+            triggerFlipUpHaptic()
         }
     }
 
@@ -981,11 +1040,12 @@ class ShhhService : Service(), SensorEventListener {
                     ) {
                         notifManager.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
                     }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error restoring DND state", e)
+                } finally {
                     wasDndActivatedByService = false
                     persistState(active = false)
                     _isDndActive.value = false
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error restoring DND state", e)
                 }
             }
         }
@@ -1072,7 +1132,9 @@ class ShhhService : Service(), SensorEventListener {
     private fun buildNotification(active: Boolean): Notification {
         val pendingIntent = PendingIntent.getActivity(
             this, 0,
-            Intent(this, MainActivity::class.java),
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
@@ -1107,6 +1169,9 @@ class ShhhService : Service(), SensorEventListener {
         private const val MAX_CLOCK_SKEW_MS = 300L
         private const val IDLE_BATCH_LATENCY_US = 500_000
         private const val EXIT_VALIDATION_TIMEOUT_MS = 1_000L
+        private const val ORIENTATION_RETRY_DELAY_MS = 1_000L
+        // Keep orientation samples bounded across UI-rate batched sensor delivery.
+        private const val ORIENTATION_SAMPLE_MAX_AGE_MS = 1_000L
 
         @Volatile
         private var activeInstance: ShhhService? = null
